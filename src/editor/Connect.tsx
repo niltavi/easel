@@ -143,6 +143,8 @@ export function ConnectHandles({api, container, enabled, selectedId, strokeWidth
     setDrag({...current, x: point.x, y: point.y, toId: target?.id ?? null, moved});
   };
   const end = (event: ReactPointerEvent<HTMLSpanElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
     const current = dragRef.current;
     const point = toScene(event.clientX, event.clientY);
     setDrag(null);
@@ -157,13 +159,9 @@ export function ConnectHandles({api, container, enabled, selectedId, strokeWidth
       strokeWidth,
     });
     if (result) {
-      console.log("[CONNECT] arrow created:", result.arrowId, "total elements:", result.next.length);
-      const arrowEl = result.next.find(el => el.id === result.arrowId);
-      console.log("[CONNECT] arrow details:", {type: arrowEl?.type, isDeleted: (arrowEl as any)?.isDeleted, startBinding: (arrowEl as any)?.startBinding, endBinding: (arrowEl as any)?.endBinding});
-      canvas.updateScene({elements: result.next, captureUpdate: CaptureUpdateAction.IMMEDIATELY});
-      const after = canvas.getSceneElementsIncludingDeleted();
-      const arrowAfter = after.find(el => el.id === result.arrowId);
-      console.log("[CONNECT] after updateScene:", {found: !!arrowAfter, totalElements: after.length, isDeleted: (arrowAfter as any)?.isDeleted});
+      // Shallow-clone every element so syncInvalidIndices (called inside updateScene) mutates the
+      // clones rather than the live scene objects — prevents version mismatches in the undo snapshot.
+      canvas.updateScene({elements: result.next.map((el) => ({...el})), captureUpdate: CaptureUpdateAction.IMMEDIATELY});
     }
   };
 
