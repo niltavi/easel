@@ -156,7 +156,15 @@ export function ConnectHandles({api, container, enabled, selectedId, strokeWidth
       strokeColor: state.currentItemStrokeColor,
       strokeWidth,
     });
-    if (result) canvas.updateScene({elements: result.next, captureUpdate: CaptureUpdateAction.IMMEDIATELY});
+    if (result) {
+      console.log("[CONNECT] arrow created:", result.arrowId, "total elements:", result.next.length);
+      const arrowEl = result.next.find(el => el.id === result.arrowId);
+      console.log("[CONNECT] arrow details:", {type: arrowEl?.type, isDeleted: (arrowEl as any)?.isDeleted, startBinding: (arrowEl as any)?.startBinding, endBinding: (arrowEl as any)?.endBinding});
+      canvas.updateScene({elements: result.next, captureUpdate: CaptureUpdateAction.IMMEDIATELY});
+      const after = canvas.getSceneElementsIncludingDeleted();
+      const arrowAfter = after.find(el => el.id === result.arrowId);
+      console.log("[CONNECT] after updateScene:", {found: !!arrowAfter, totalElements: after.length, isDeleted: (arrowAfter as any)?.isDeleted});
+    }
   };
 
   const target = drag?.toId ? elements.find((element) => element.id === drag.toId) : undefined;

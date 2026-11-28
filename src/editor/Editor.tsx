@@ -187,8 +187,20 @@ export function Editor({workId, nonce, theme, onUi, ref}: Props) {
     [save],
   );
 
+  const arrowTracker = useRef<Set<string>>(new Set());
   const onChange = useCallback(
     (elements: readonly ExcalidrawElement[], state: CanvasState, _files: BinaryFiles) => {
+      // DEBUG: track arrow elements
+      const arrows = elements.filter(el => el.type === "arrow" && !el.isDeleted);
+      const arrowIds = new Set(arrows.map(el => el.id));
+      for (const id of arrowTracker.current) {
+        if (!arrowIds.has(id)) {
+          console.warn("[ARROW LOST]", id, "was present, now gone. Total elements:", elements.length, "Deleted arrows:", elements.filter(el => el.type === "arrow" && el.isDeleted).map(el => el.id));
+          console.trace("[ARROW LOST] stack trace");
+        }
+      }
+      arrowTracker.current = arrowIds;
+
       publishUi(state);
       // On tool change, convert the "next stroke width" into this tool's value so every tool draws equally thick.
       const width = canvasWidth(level.current, state.activeTool.type);
