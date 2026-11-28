@@ -2,9 +2,13 @@
 import * as store from "./db.ts";
 import {parseDocument, serializeDocument} from "./file.ts";
 import {t} from "./i18n.ts";
-import {currentWork, editor, getState, isAvailable, notify, setState, visibleWorks} from "./state.ts";
+import {canOpenWork, currentWork, editor, getState, isAvailable, notify, setState, visibleWorks} from "./state.ts";
 import type {Scene, Session, WorkMeta} from "./types.ts";
 import {emptyScene} from "./types.ts";
+
+let autoSyncPreference = true;
+export function setAutoSyncCached(value: boolean) { autoSyncPreference = value; }
+export function getAutoSyncCached() { return autoSyncPreference; }
 
 const LAST_OPENED = "lastOpened";
 const PENDING_DELETES = "pendingDeletes";
@@ -29,18 +33,31 @@ function uniqueName(base: string): string {
   }
 }
 
-function blankMeta(name: string, account: string | null = null): WorkMeta {
+function blankMeta(name: string): WorkMeta {
   const now = Date.now();
-  return {id: newId(), name, account, createdAt: now, updatedAt: now, openedAt: now, cloud: null};
+  return {id: newId(), name, account: null, createdAt: now, updatedAt: now, openedAt: now, cloud: null};
+}
+
+/**
+ * A new work. While signed in it belongs to the account and syncs by default; it stays on this device only after the user moves it back.
+ * A blank work has nothing to upload until its first change, so untouched canvases don't pile up in the cloud.
+ */
+function newMeta(name: string, hasContent: boolean): WorkMeta {
+  const meta = blankMeta(name);
+  const session = getState().session;
+  if (!session || !autoSyncPreference) return meta;
+  return {...meta, account: session.user.id, cloud: {baseVersion: 0, dirty: hasContent, downloaded: true, rev: hasContent ? 1 : 0}};
 }
 
 /** Startup: restore the last opened work if available; otherwise fall back to the most recent available one, and failing that provide a blank canvas. */
 export async function loadWorkspace() {
-  const [works, session, lastOpened] = await Promise.all([
+  const [works, session, lastOpened, autoSync] = await Promise.all([
     store.allWorks(),
     store.kvGet<Session>("session"),
     store.kvGet<string>(LAST_OPENED),
+    store.kvGet<boolean>("autoSync"),
   ]);
+  autoSyncPreference = autoSync !== false;
   setState({works, session: session ?? null});
   const candidates = visibleWorks().filter(isAvailable);
   const target = candidates.find((work) => work.id === lastOpened) ?? candidates[0];
@@ -58,7 +75,7 @@ async function setCurrent(id: string) {
 
 export async function createWork(): Promise<string> {
   await editor.flush();
-  const meta = blankMeta(uniqueName(t("name.untitled")));
+  const meta = newMeta(uniqueName(t("name.untitled")), false);
   await store.putWork(meta, emptyScene());
   await setCurrent(meta.id);
   return meta.id;
@@ -68,10 +85,11 @@ export async function createWork(): Promise<string> {
  * Switch to a work that is available on this device. Works not yet downloaded are downloaded by the sync layer first, see openWork in sync.ts.
  */
 export async function openLocalWork(id: string): Promise<boolean> {
-  if (id === getState().currentId) return true;
   const work = getState().works.find((item) => item.id === id);
-  if (!work || !isAvailable(work)) return false;
+  if (!work || !canOpenWork(work) || !isAvailable(work)) return false;
+  if (id === getState().currentId) return true;
   await editor.flush();
+  if (!canOpenWork(work)) return false;
   await setCurrent(id);
   return true;
 }
@@ -84,7 +102,7 @@ export async function ensureCurrent() {
   const next = visible.find(isAvailable);
   if (next) await setCurrent(next.id);
   else {
-    const meta = blankMeta(uniqueName(t("name.untitled")));
+    const meta = newMeta(uniqueName(t("name.untitled")), false);
     await store.putWork(meta, emptyScene());
     await setCurrent(meta.id);
   }
@@ -155,7 +173,7 @@ export async function duplicateWork(id: string): Promise<string | null> {
   const source = await store.getWork(id);
   const scene = await store.getScene(id);
   if (!source || !scene) return null;
-  const meta = {...blankMeta(uniqueName(t("name.copy", {name: source.name})), source.account)};
+  const meta = newMeta(uniqueName(t("name.copy", {name: source.name})), true);
   await store.putWork(meta, scene);
   await setCurrent(meta.id);
   return meta.id;
@@ -183,7 +201,7 @@ export async function importDocument(text: string, sanitize: (scene: Scene) => S
   const parsed = parseDocument(text);
   const scene = sanitize(parsed.scene);
   await editor.flush();
-  const meta = blankMeta(uniqueName(parsed.name));
+  const meta = newMeta(uniqueName(parsed.name), true);
   await store.putWork(meta, scene);
   await setCurrent(meta.id);
   return meta.id;

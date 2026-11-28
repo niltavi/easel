@@ -1,218 +1,127 @@
-import {Button, Description, Form, Input, InputOTP, Label, Modal, TextField} from "@heroui/react";
+import {Button, Modal, Skeleton} from "@heroui/react";
 import {useEffect, useState} from "react";
-import {ApiError} from "../lib/api.ts";
+import type {AuthConfig} from "../../shared/api.ts";
+import {api, ApiError} from "../lib/api.ts";
 import {t} from "../lib/i18n.ts";
-import {authMode, register, requestCode, signInWithPassword, verifyCode} from "../lib/sync.ts";
+import {register, signInWithPassword} from "../lib/sync.ts";
+import {pageHref, type Locale} from "../site/routes.ts";
+import {PasswordRegister, PasswordSignIn, type AuthLink} from "./PasswordAuth.tsx";
 
-interface Props {
-  isOpen: boolean;
-  onOpenChange: (open: boolean) => void;
-  /** Why sign-in was opened; shown below the heading. */
+interface AuthFormProps {
   reason?: string;
   defaultEmail?: string;
+  creating: boolean;
+  locale?: Locale;
+  onSwitch?: () => void;
   onSignedIn: () => void;
 }
 
-const RESEND_SECONDS = 60;
+interface DialogProps extends Pick<AuthFormProps, "reason" | "defaultEmail" | "onSignedIn"> {
+  isOpen: boolean;
+  onOpenChange: (open: boolean) => void;
+}
+
+const CONFIG_RETRY_MS = 3000;
 
 function describe(error: unknown): string {
   if (error instanceof ApiError) return error.code === "network" ? t("auth.errorNetwork") : error.message;
   return t("auth.errorGeneric");
 }
 
-export function AuthDialog({isOpen, onOpenChange, reason, defaultEmail = "", onSignedIn}: Props) {
-  // "code" is the default flow; a self-hosted server reports "password" and the dialog switches to it.
-  const [mode, setMode] = useState<"code" | "password">("code");
+export function AuthDialog({isOpen, onOpenChange, reason, defaultEmail, onSignedIn}: DialogProps) {
   const [creating, setCreating] = useState(false);
-  const [password, setPassword] = useState("");
-  const [step, setStep] = useState<"email" | "code">("email");
-  const [email, setEmail] = useState(defaultEmail);
-  const [code, setCode] = useState("");
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState("");
-  const [wait, setWait] = useState(0);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    setStep("email");
-    setEmail(defaultEmail);
-    setCode("");
-    setError("");
-    setPassword("");
-    setCreating(false);
-    let current = true;
-    void authMode().then((value) => current && setMode(value));
-    return () => {
-      current = false;
-    };
-  }, [isOpen, defaultEmail]);
-
-  useEffect(() => {
-    if (wait <= 0) return;
-    const timer = setTimeout(() => setWait((seconds) => seconds - 1), 1000);
-    return () => clearTimeout(timer);
-  }, [wait]);
-
-  const send = async () => {
-    setPending(true);
-    setError("");
-    try {
-      await requestCode(email.trim());
-      setStep("code");
-      setCode("");
-      setWait(RESEND_SECONDS);
-    } catch (cause) {
-      if (cause instanceof ApiError && cause.code === "rate_limited") {
-        // A code was already sent within the last minute: let the user go straight to entering it.
-        setStep("code");
-        setWait(RESEND_SECONDS);
-      } else setError(describe(cause));
-    } finally {
-      setPending(false);
-    }
+  const change = (open: boolean) => {
+    if (!open) setCreating(false);
+    onOpenChange(open);
   };
-
-  // Editing a field clears the message from the last attempt.
-  const edit = (set: (value: string) => void) => (value: string) => {
-    set(value);
-    setError("");
-  };
-
-  const submitPassword = async () => {
-    setPending(true);
-    setError("");
-    try {
-      await (creating ? register : signInWithPassword)(email.trim(), password);
-      onOpenChange(false);
-      onSignedIn();
-    } catch (cause) {
-      setError(describe(cause));
-    } finally {
-      setPending(false);
-    }
-  };
-
-  const verify = async (value: string) => {
-    setPending(true);
-    setError("");
-    try {
-      await verifyCode(email.trim(), value);
-      onOpenChange(false);
-      onSignedIn();
-    } catch (cause) {
-      setError(describe(cause));
-      setCode("");
-    } finally {
-      setPending(false);
-    }
-  };
-
   return (
-    <Modal.Backdrop isOpen={isOpen} onOpenChange={onOpenChange}>
+    <Modal.Backdrop isOpen={isOpen} onOpenChange={change}>
       <Modal.Container placement="auto">
-        <Modal.Dialog className="sm:max-w-sm">
+        <Modal.Dialog className="sm:max-w-sm" aria-label={creating ? t("auth.registerTitle") : t("auth.title")}>
           <Modal.CloseTrigger />
-          <Modal.Header>
-            <Modal.Heading>
-              {mode === "password" ? (creating ? t("auth.registerTitle") : t("auth.title")) : step === "email" ? t("auth.title") : t("auth.codeTitle")}
-            </Modal.Heading>
-            {/* A long address has no break opportunities of its own; without this it runs past the dialog and is cut off. */}
-            <p className="mt-1.5 text-sm leading-6 wrap-anywhere text-muted">
-              {mode === "password"
-                ? creating
-                  ? t("auth.introRegister")
-                  : (reason ?? t("auth.introPassword"))
-                : step === "email"
-                  ? (reason ?? t("auth.intro"))
-                  : t("auth.codeSent", {email: email.trim()})}
-            </p>
-          </Modal.Header>
-          <Modal.Body>
-            {mode === "password" ? (
-              <Form
-                className="flex flex-col gap-4"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  void submitPassword();
-                }}
-              >
-                <TextField isRequired name="email" type="email" value={email} onChange={edit(setEmail)} autoFocus>
-                  <Label>{t("auth.email")}</Label>
-                  <Input placeholder="name@example.com" autoComplete="email" inputMode="email" />
-                </TextField>
-                <TextField isRequired name="password" type="password" value={password} onChange={edit(setPassword)} minLength={creating ? 8 : undefined} maxLength={128}>
-                  <Label>{t("auth.password")}</Label>
-                  <Input autoComplete={creating ? "new-password" : "current-password"} />
-                  {error ? <p className="field-error" data-visible role="alert">{error}</p> : creating ? <Description>{t("auth.passwordHint")}</Description> : null}
-                </TextField>
-                <Button type="submit" variant="primary" isPending={pending} className="w-full">
-                  {creating ? t("auth.createAccount") : t("common.signIn")}
-                </Button>
-                <Button size="sm" variant="ghost" className="self-start" onPress={() => { setCreating(!creating); setError(""); }}>
-                  {creating ? t("auth.toSignIn") : t("auth.toRegister")}
-                </Button>
-              </Form>
-            ) : step === "email" ? (
-              <Form
-                className="flex flex-col gap-4"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  void send();
-                }}
-              >
-                {/* A failed send is not an invalid email: marking the field invalid would fail the browser's own validation and block every retry. */}
-                <TextField isRequired name="email" type="email" value={email} onChange={edit(setEmail)} autoFocus>
-                  <Label>{t("auth.email")}</Label>
-                  <Input placeholder="name@example.com" autoComplete="email" inputMode="email" />
-                  {error ? <p className="field-error" data-visible role="alert">{error}</p> : null}
-                </TextField>
-                <Button type="submit" variant="primary" isPending={pending} className="w-full">
-                  {t("auth.getCode")}
-                </Button>
-              </Form>
-            ) : (
-              <Form
-                className="flex flex-col gap-4"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  if (code.length === 6) void verify(code);
-                }}
-              >
-                <div className="flex flex-col gap-2">
-                  <Label>{t("auth.codeLabel")}</Label>
-                  <InputOTP maxLength={6} value={code} onChange={setCode} onComplete={(value) => void verify(value)} isInvalid={error !== ""} autoFocus aria-label={t("auth.codeLabel")}>
-                    <InputOTP.Group>
-                      {[0, 1, 2].map((index) => (
-                        <InputOTP.Slot key={index} index={index} />
-                      ))}
-                    </InputOTP.Group>
-                    <InputOTP.Separator />
-                    <InputOTP.Group>
-                      {[3, 4, 5].map((index) => (
-                        <InputOTP.Slot key={index} index={index} />
-                      ))}
-                    </InputOTP.Group>
-                  </InputOTP>
-                  {/* Same type size as the hint it replaces, so the dialog keeps its height when a code is rejected. */}
-                  {error ? <p className="text-xs text-danger" role="alert">{error}</p> : <Description>{t("auth.noCode")}</Description>}
-                </div>
-                <Button type="submit" variant="primary" isPending={pending} isDisabled={code.length !== 6} className="w-full">
-                  {t("common.signIn")}
-                </Button>
-                {/* No negative margins here: the dialog body is a scroll container, so anything past its edge shows a horizontal scrollbar. */}
-                <div className="flex items-center justify-between gap-2">
-                  <Button size="sm" variant="ghost" onPress={() => { setStep("email"); setError(""); }}>
-                    {t("auth.changeEmail")}
-                  </Button>
-                  <Button size="sm" variant="ghost" className="tabular-nums" isDisabled={wait > 0 || pending} onPress={() => void send()}>
-                    {wait > 0 ? t("auth.resendIn", {seconds: wait}) : t("auth.resend")}
-                  </Button>
-                </div>
-              </Form>
-            )}
+          <Modal.Body className="pt-9">
+            {isOpen && <AuthForm reason={reason} defaultEmail={defaultEmail} creating={creating}
+              onSwitch={() => setCreating(!creating)} onSignedIn={() => { change(false); onSignedIn(); }} />}
           </Modal.Body>
         </Modal.Dialog>
       </Modal.Container>
     </Modal.Backdrop>
   );
+}
+
+export function AuthPage(props: AuthFormProps) {
+  return <main className="site-auth"><AuthForm {...props} /></main>;
+}
+
+function AuthForm({reason, defaultEmail, creating, locale, onSwitch, onSignedIn}: AuthFormProps) {
+  const [config, setConfig] = useState<AuthConfig>();
+
+  // Keep the skeleton up and retry quietly until the server answers.
+  useEffect(() => {
+    let current = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const load = () => void api.authConfig().then((value) => {
+      if (current) setConfig(value);
+    }, () => {
+      if (current) timer = setTimeout(load, CONFIG_RETRY_MS);
+    });
+    load();
+    return () => { current = false; clearTimeout(timer); };
+  }, []);
+
+  if (!config) return <Lines />;
+
+  const Heading = locale ? "h1" : "h2";
+  const context = reason && <p className="text-sm text-muted wrap-anywhere">{reason}</p>;
+  const identityButton = config.identityLogin && config.signInUrl ? (
+    <Button variant="secondary" className="w-full" onPress={() => { window.location.href = config.signInUrl!; }}>
+      {t("auth.identityButton")}
+    </Button>
+  ) : null;
+
+  if (!config.localLogin) {
+    return <div className="nt-auth nt-auth--signin nt-fade-up">
+      <Heading className="nt-auth__title">{t("common.signIn")}</Heading>
+      {context}
+      {identityButton}
+    </div>;
+  }
+
+  const alternative = identityButton && <>
+    <p className="nt-auth__links">{t("auth.or")}</p>
+    {identityButton}
+  </>;
+  const target = (page: "login" | "register"): AuthLink | undefined => locale
+    ? {href: pageHref(page, locale)}
+    : onSwitch && {href: "#", onClick: (event) => { event.preventDefault(); onSwitch(); }};
+
+  if (creating) {
+    return <PasswordRegister title={<Heading>{t("auth.createAnAccount")}</Heading>} defaultEmail={defaultEmail}
+      signIn={target("login") ?? {href: "#"}} alternative={alternative}
+      onSubmit={async (email, password) => {
+        try {
+          await register(email, password);
+          onSignedIn();
+        } catch (cause) {
+          return {message: describe(cause)};
+        }
+      }}>{context}</PasswordRegister>;
+  }
+  return <PasswordSignIn title={<Heading className="nt-auth__title">{t("common.signIn")}</Heading>} defaultEmail={defaultEmail}
+    register={target("register")} alternative={alternative}
+    onSubmit={async (email, password) => {
+      try {
+        await signInWithPassword(email, password);
+        onSignedIn();
+      } catch (cause) {
+        return describe(cause);
+      }
+    }}>{context}</PasswordSignIn>;
+}
+
+// Loading placeholder from niltavi-identity (web/src/auth.tsx).
+function Lines() {
+  return <div className="nt-auth" aria-busy="true">
+    <Skeleton className="h-7 w-2/3 rounded" /><Skeleton className="h-10 w-full rounded" /><Skeleton className="h-10 w-full rounded" />
+  </div>;
 }

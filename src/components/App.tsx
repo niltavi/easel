@@ -8,14 +8,18 @@ import {Editor, type EditorHandle, type EditorUi} from "../editor/Editor.tsx";
 import {DEFAULT_INK} from "../editor/tools.ts";
 import {api, ApiError} from "../lib/api.ts";
 import {EASEL_EXTENSION, EaselFileError} from "../lib/file.ts";
-import {useAppState, useIsMobile, useTheme} from "../lib/hooks.ts";
-import {localeName, otherLocale, setLocale, t} from "../lib/i18n.ts";
+import {useAppState, useIsMobile} from "../lib/hooks.ts";
+import {t} from "../lib/i18n.ts";
+import {useTheme} from "../site/theme.ts";
+import type {Locale} from "../site/routes.ts";
+import "../index.css";
 import {currentWork, getState, notify, onNotice, setState, ui as uiBridge, visibleWorks} from "../lib/state.ts";
-import {activeSession, disableSync, enableSync, expireSession, openWork, refreshQuota, signOut, syncNow} from "../lib/sync.ts";
+import {activeSession, authConfig, disableSync, enableSync, expireSession, handleAuthCallback, openWork, refreshQuota, signOut, syncNow} from "../lib/sync.ts";
 import {workStatus, type WorkMeta} from "../lib/types.ts";
 import {createWork, duplicateWork, exportDocument, importDocument, loadWorkspace, removeWork, renameWork} from "../lib/works.ts";
 import {AiPanel} from "./AiPanel.tsx";
 import {AuthDialog} from "./AuthDialog.tsx";
+import {SettingsModal} from "./SettingsModal.tsx";
 import {EditorToolbar, PreviewBar} from "./Toolbar.tsx";
 import {StatusLine, WorkList, WorkMenuItems, type WorkAction} from "./WorkList.tsx";
 
@@ -27,10 +31,12 @@ let started = false;
 function start() {
   if (started) return;
   started = true;
-  void loadWorkspace().then(() => {
-    void syncNow();
-    void refreshQuota();
-  });
+  void handleAuthCallback().then(() =>
+    loadWorkspace().then(() => {
+      void syncNow();
+      void refreshQuota();
+    }),
+  );
   window.addEventListener("online", () => {
     setState({online: true});
     void syncNow();
@@ -46,7 +52,7 @@ function start() {
 
 type Confirm = {kind: "delete" | "sync-off"; work: WorkMeta} | null;
 
-export function App() {
+export function App({locale}: {locale: Locale}) {
   const state = useAppState();
   const isMobile = useIsMobile();
   const theme = useTheme();
@@ -54,17 +60,35 @@ export function App() {
   const [editorUi, setEditorUi] = useState<EditorUi>(INITIAL_UI);
   const [sidebar, setSidebar] = useState(() => localStorage.getItem(SIDEBAR_KEY) !== "closed");
   const [drawer, setDrawer] = useState(false);
+  const [opening, setOpening] = useState(false);
+  const openingWork = useRef(false);
   const [auth, setAuth] = useState<{open: boolean; reason?: string; then?: () => void}>({open: false});
   const [renaming, setRenaming] = useState<WorkMeta | null>(null);
   const [confirm, setConfirm] = useState<Confirm>(null);
   const [ai, setAi] = useState<{open: boolean; pending: boolean; error: string; count: number}>({open: false, pending: false, error: "", count: 0});
+  const [settings, setSettings] = useState(false);
   const aiRequest = useRef<AbortController | null>(null);
 
   const work = currentWork(state);
   const works = visibleWorks(state);
   const getEditor = useCallback(() => editorRef.current, []);
 
+  const signIn = useCallback(async () => {
+    const config = await authConfig();
+    // Identity is the only method on offer: go straight to it. Otherwise the dialog lists what is available.
+    if (!config.localLogin && config.signInUrl) window.location.href = config.signInUrl;
+    else setAuth({open: true});
+  }, []);
+
   useEffect(start, []);
+
+  useEffect(() => {
+    const preventPageZoom = (event: WheelEvent) => {
+      if (event.ctrlKey && !(event.target as Element | null)?.closest?.(".excalidraw")) event.preventDefault();
+    };
+    window.addEventListener("wheel", preventPageZoom, {passive: false});
+    return () => window.removeEventListener("wheel", preventPageZoom);
+  }, []);
 
   useEffect(
     () =>
@@ -89,15 +113,15 @@ export function App() {
   );
 
   useEffect(() => {
-    uiBridge.openAuth = () => setAuth({open: true});
+    uiBridge.openAuth = () => void signIn();
     return () => {
       uiBridge.openAuth = () => {};
     };
-  }, []);
+  }, [signIn]);
 
   useEffect(() => {
     document.title = work ? `${work.name} · Easel` : "Easel";
-  }, [work?.name]);
+  }, [work?.name, locale]);
 
   // Switched to another work: the AI panel and any in-flight request no longer apply.
   useEffect(() => {
@@ -114,7 +138,15 @@ export function App() {
   };
 
   const open = async (id: string) => {
-    if (await openWork(id)) setDrawer(false);
+    if (openingWork.current) return;
+    openingWork.current = true;
+    setOpening(true);
+    try {
+      if (await openWork(id)) setDrawer(false);
+    } finally {
+      openingWork.current = false;
+      setOpening(false);
+    }
   };
 
   const exportFile = async (target: WorkMeta) => {
@@ -127,6 +159,7 @@ export function App() {
     if (!file) return;
     try {
       await importDocument(await file.text(), sanitizeScene);
+      void syncNow();
       setDrawer(false);
       notify({kind: "success", title: t("import.done")});
     } catch (error) {
@@ -141,12 +174,15 @@ export function App() {
   const turnOnSync = (target: WorkMeta) => {
     const run = () => void enableSync(target.id);
     if (activeSession()) run();
-    else setAuth({open: true, reason: t("auth.syncReason"), then: run});
+    else void signIn();
   };
 
   const onAction = (action: WorkAction, target: WorkMeta) => {
     if (action === "rename") setRenaming(target);
-    else if (action === "duplicate") void duplicateWork(target.id).then(() => setDrawer(false));
+    else if (action === "duplicate") void duplicateWork(target.id).then(() => {
+        void syncNow();
+        setDrawer(false);
+      });
     else if (action === "export") void exportFile(target);
     else if (action === "sync-on") turnOnSync(target);
     else setConfirm({kind: action, work: target});
@@ -159,7 +195,7 @@ export function App() {
       setAi({open: true, pending: false, error: "", count: countObjects(editorRef.current?.diagram().diagram ?? {nodes: [], edges: []})});
     };
     if (activeSession()) openPanel();
-    else setAuth({open: true, reason: t("auth.aiReason"), then: openPanel});
+    else void signIn();
   };
 
   const closeAi = () => {
@@ -208,14 +244,6 @@ export function App() {
     }
   };
 
-  if (state.phase === "loading" || !work) {
-    return (
-      <div className="easel-loading" role="status" aria-label={t("app.opening")}>
-        <Spinner />
-      </div>
-    );
-  }
-
   const list = (
     <WorkList
       works={works}
@@ -225,8 +253,9 @@ export function App() {
       onAction={onAction}
       onNew={() => void createWork().then(() => setDrawer(false))}
       onImport={() => void importFile()}
-      onSignIn={() => setAuth({open: true})}
+      onSignIn={() => void signIn()}
       onSignOut={() => void signOut()}
+      onSettings={() => setSettings(true)}
     />
   );
 
@@ -234,80 +263,83 @@ export function App() {
     <div className="easel" data-sidebar={!isMobile && sidebar ? "open" : "closed"}>
       {!isMobile && sidebar && <aside className="easel-side">{list}</aside>}
       <main className="easel-main">
-        <header className="easel-top">
-          <Tooltip delay={500}>
-            <Button isIconOnly size="sm" variant="ghost" aria-label={isMobile ? t("app.openWorkList") : sidebar ? t("app.collapseWorkList") : t("app.expandWorkList")} aria-expanded={isMobile ? drawer : sidebar} onPress={toggleSidebar}>
-              {isMobile ? <Bars aria-hidden /> : <LayoutSideContentLeft aria-hidden />}
-            </Button>
-            <Tooltip.Content placement="bottom">{t("app.workList")}</Tooltip.Content>
-          </Tooltip>
-          <WorkName key={work.id} work={work} />
-          <div className="easel-top__state" aria-live="polite">
-            {state.save === "failed" ? (
-              <span className="easel-status" data-status="failed">{t("status.saveFailed")}</span>
-            ) : state.save === "saving" ? (
-              <span className="easel-status">{t("status.saving")}</span>
-            ) : (
-              <StatusLine work={work} compact />
-            )}
-            {!state.online && (
-              <span className="easel-status" title={t("status.offline")}>
-                <CloudSlash aria-hidden width={12} height={12} />
-                <span className="easel-top__wide">{t("status.offline")}</span>
-              </span>
-            )}
-          </div>
-          <span className="ms-auto" />
-          <Tooltip delay={500}>
-            <Button isIconOnly size="sm" variant="ghost" aria-label={t("app.fitLabel")} onPress={() => editorRef.current?.fit()}>
-              <ArrowsExpand aria-hidden />
-            </Button>
-            <Tooltip.Content placement="bottom">{t("app.fit")}</Tooltip.Content>
-          </Tooltip>
-          <Dropdown>
-            <Button isIconOnly size="sm" variant="ghost" aria-label={t("app.workMenu")}>
-              <Ellipsis aria-hidden />
-            </Button>
-            <Dropdown.Popover placement="bottom end">
-              <Dropdown.Menu
-                onAction={(key) => {
-                  if (key === "ai") openAi();
-                  else if (key === "png") void editorRef.current?.exportPng();
-                  else if (key === "import") void importFile();
-                  else if (key === "language") setLocale(otherLocale);
-                  else onAction(key as WorkAction, work);
-                }}
-              >
-                <Dropdown.Item id="ai" textValue={t("ai.title")}>
-                  <Label>{t("ai.title")}</Label>
-                </Dropdown.Item>
-                <Dropdown.Item id="png" textValue={t("common.exportPng")}>
-                  <Label>{t("common.exportPng")}</Label>
-                </Dropdown.Item>
-                <Dropdown.Item id="import" textValue={t("common.importFile")}>
-                  <Label>{t("common.importFile")}</Label>
-                </Dropdown.Item>
-                <WorkMenuItems work={work} />
-                <Dropdown.Item id="language" textValue={localeName(otherLocale)}>
-                  <Label lang={otherLocale}>{localeName(otherLocale)}</Label>
-                </Dropdown.Item>
-              </Dropdown.Menu>
-            </Dropdown.Popover>
-          </Dropdown>
-        </header>
-        <div className="easel-stage">
-          <Editor ref={editorRef} workId={work.id} nonce={state.loadNonce} theme={theme} onUi={setEditorUi} />
-          <div className="easel-dock">
-            {editorUi.preview ? (
-              <PreviewBar summary={editorUi.preview} onApply={() => void editorRef.current?.applyPreview()} onCancel={() => editorRef.current?.cancelPreview()} />
-            ) : (
-              <>
-                <AiPanel isOpen={ai.open} isMobile={isMobile} pending={ai.pending} error={ai.error} quota={state.quota} objectCount={ai.count} onSubmit={(prompt) => void submitAi(prompt)} onClose={closeAi} />
-                {!(ai.open && !isMobile) && <EditorToolbar ui={editorUi} editor={getEditor} onAi={openAi} />}
-              </>
-            )}
-          </div>
-        </div>
+        {state.phase === "ready" && work ? (
+          <>
+            <header className="easel-top">
+              <Tooltip delay={500}>
+                <Button isIconOnly size="sm" variant="ghost" aria-label={isMobile ? t("app.openWorkList") : sidebar ? t("app.collapseWorkList") : t("app.expandWorkList")} aria-expanded={isMobile ? drawer : sidebar} onPress={toggleSidebar}>
+                  {isMobile ? <Bars aria-hidden /> : <LayoutSideContentLeft aria-hidden />}
+                </Button>
+                <Tooltip.Content placement="bottom">{t("app.workList")}</Tooltip.Content>
+              </Tooltip>
+              <WorkName key={work.id} work={work} />
+              <div className="easel-top__state" aria-live="polite">
+                {state.save === "failed" ? (
+                  <span className="easel-status" data-status="failed">{t("status.saveFailed")}</span>
+                ) : state.save === "saving" ? (
+                  <span className="easel-status">{t("status.saving")}</span>
+                ) : (
+                  <StatusLine work={work} compact />
+                )}
+                {!state.online && (
+                  <span className="easel-status" title={t("status.offline")}>
+                    <CloudSlash aria-hidden width={12} height={12} />
+                    <span className="easel-top__wide">{t("status.offline")}</span>
+                  </span>
+                )}
+              </div>
+              <span className="ms-auto" />
+              <Tooltip delay={500}>
+                <Button isIconOnly size="sm" variant="ghost" aria-label={t("app.fitLabel")} onPress={() => editorRef.current?.fit()}>
+                  <ArrowsExpand aria-hidden />
+                </Button>
+                <Tooltip.Content placement="bottom">{t("app.fit")}</Tooltip.Content>
+              </Tooltip>
+              <Dropdown>
+                <Button isIconOnly size="sm" variant="ghost" aria-label={t("app.workMenu")}>
+                  <Ellipsis aria-hidden />
+                </Button>
+                <Dropdown.Popover placement="bottom end">
+                  <Dropdown.Menu
+                    onAction={(key) => {
+                      if (key === "ai") openAi();
+                      else if (key === "png") void editorRef.current?.exportPng();
+                      else if (key === "import") void importFile();
+                      else onAction(key as WorkAction, work);
+                    }}
+                  >
+                    <Dropdown.Item id="ai" textValue={t("ai.title")}>
+                      <Label>{t("ai.title")}</Label>
+                    </Dropdown.Item>
+                    <Dropdown.Item id="png" textValue={t("common.exportPng")}>
+                      <Label>{t("common.exportPng")}</Label>
+                    </Dropdown.Item>
+                    <Dropdown.Item id="import" textValue={t("common.importFile")}>
+                      <Label>{t("common.importFile")}</Label>
+                    </Dropdown.Item>
+                    <WorkMenuItems work={work} />
+                  </Dropdown.Menu>
+                </Dropdown.Popover>
+              </Dropdown>
+            </header>
+            <div className="easel-stage" aria-busy={opening}>
+              {opening && <div className="easel-opening" role="status" aria-label={t("app.opening")}><Spinner size="sm" /></div>}
+              <Editor ref={editorRef} workId={work.id} nonce={state.loadNonce} theme={theme} onUi={setEditorUi} />
+              <div className="easel-dock">
+                {editorUi.preview ? (
+                  <PreviewBar summary={editorUi.preview} onApply={() => void editorRef.current?.applyPreview()} onCancel={() => editorRef.current?.cancelPreview()} />
+                ) : (
+                  <>
+                    <AiPanel isOpen={ai.open} isMobile={isMobile} pending={ai.pending} error={ai.error} quota={state.quota} objectCount={ai.count} onSubmit={(prompt) => void submitAi(prompt)} onClose={closeAi} />
+                    {!(ai.open && !isMobile) && <EditorToolbar ui={editorUi} editor={getEditor} onAi={openAi} />}
+                  </>
+                )}
+              </div>
+            </div>
+          </>
+        ) : (
+          <div className="site-pending" role="status" aria-label={t("app.opening")}><Spinner /></div>
+        )}
       </main>
 
       <Drawer.Backdrop isOpen={isMobile && drawer} onOpenChange={setDrawer}>
@@ -329,6 +361,7 @@ export function App() {
           then?.();
         }}
       />
+      <SettingsModal isOpen={settings} onOpenChange={setSettings} onSignOut={() => void signOut()} />
       <RenameDialog work={renaming} onClose={() => setRenaming(null)} />
       <ConfirmDialog confirm={confirm} onClose={() => setConfirm(null)} />
       <Toast.Provider placement={isMobile ? "top" : "top end"} />
@@ -417,36 +450,44 @@ function ConfirmDialog({confirm, onClose}: {confirm: Confirm; onClose: () => voi
     setPending(true);
     try {
       if (kind === "delete") await removeWork(work.id);
-      else await disableSync(work.id);
+      else if (await disableSync(work.id)) {
+        notify({kind: "success", title: t("sync.movedLocalTitle", {name: work.name}), description: t("sync.movedLocalBody")});
+      }
     } finally {
       setPending(false);
       onClose();
     }
   };
   const body =
-    kind === "sync-off"
-      ? t("confirm.syncOffBody")
-      : status === "local"
-        ? t("confirm.deleteLocal")
-        : status === "remote"
-          ? t("confirm.deleteRemote")
-          : t("confirm.deleteBoth");
+    kind === "sync-off" ? (
+      <ul className="list-disc space-y-1.5 ps-5">
+        <li>{t("confirm.syncOffBody")}</li>
+        <li className="text-danger">{t("confirm.syncOffRisk")}</li>
+        <li>{t("confirm.syncOffUndo")}</li>
+      </ul>
+    ) : (
+      <p>
+        {status === "local"
+          ? t("confirm.deleteLocal")
+          : status === "remote"
+            ? t("confirm.deleteRemote")
+            : t("confirm.deleteBoth")}
+      </p>
+    );
   return (
     <AlertDialog.Backdrop isOpen={confirm !== null} onOpenChange={(isOpen) => !isOpen && !pending && onClose()}>
       <AlertDialog.Container>
         <AlertDialog.Dialog className="sm:max-w-[400px]">
           <AlertDialog.Header>
-            <AlertDialog.Icon status={kind === "delete" ? "danger" : "warning"} />
+            <AlertDialog.Icon status="danger" />
             <AlertDialog.Heading>{kind === "delete" ? t("confirm.deleteTitle", {name: work.name}) : t("confirm.syncOffTitle", {name: work.name})}</AlertDialog.Heading>
           </AlertDialog.Header>
-          <AlertDialog.Body>
-            <p>{body}</p>
-          </AlertDialog.Body>
+          <AlertDialog.Body>{body}</AlertDialog.Body>
           <AlertDialog.Footer>
             <Button variant="tertiary" isDisabled={pending} onPress={onClose}>
               {t("common.cancel")}
             </Button>
-            <Button variant={kind === "delete" ? "danger" : "primary"} isPending={pending} onPress={() => void run()}>
+            <Button variant="danger" isPending={pending} onPress={() => void run()}>
               {kind === "delete" ? t("common.delete") : t("confirm.syncOff")}
             </Button>
           </AlertDialog.Footer>
