@@ -321,7 +321,7 @@ export function Editor({workId, nonce, theme, onUi, ref}: Props) {
                 elements: api.getSceneElementsIncludingDeleted().map((element) => {
                   const isTarget = targets.has(element.id);
                   const isLabel = element.type === "text" && element.containerId !== null && targets.has(element.containerId);
-                  if (!isTarget && !(isLabel && color)) return element;
+                  if (!isTarget && !(isLabel && color)) return {...element};
                   return newElementWith(element, {
                     ...(color ? {strokeColor: color} : {}),
                     ...(width && isTarget && element.type !== "text" ? {strokeWidth: canvasWidth(width, element.type)} : {}),
