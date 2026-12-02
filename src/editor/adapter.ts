@@ -367,6 +367,14 @@ export function connect(
   } as ExcalidrawElementSkeleton);
   const arrow = built.find((element) => element.type === "arrow") as Mutable<ExcalidrawLinearElement> | undefined;
   if (!arrow) return null;
+  const dx = arrow.points[0][0];
+  const dy = arrow.points[0][1];
+  if (dx !== 0 || dy !== 0) {
+    arrow.x += dx;
+    arrow.y += dy;
+    (arrow as Mutable<ExcalidrawLinearElement>).points = arrow.points.map(([px, py]) => [px - dx, py - dy]) as typeof arrow.points;
+  }
+  arrow.roundness = {type: 2};
   arrow.startBinding = {elementId: from.id, focus: 0, gap: BINDING_GAP};
   arrow.endBinding = to ? {elementId: to.id, focus: 0, gap: BINDING_GAP} : null;
   const ends = new Set([from.id, ...(to ? [to.id] : [])]);
